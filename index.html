@@ -4,6 +4,7 @@
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
 <title>The Reading Room</title>
+<script src="https://accounts.google.com/gsi/client" async></script>
 <link rel="preconnect" href="https://fonts.googleapis.com">
 <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
 <link href="https://fonts.googleapis.com/css2?family=Fredoka:wght@400;500;600;700&family=Nunito:wght@400;600;700;800;900&display=swap" rel="stylesheet">
@@ -152,6 +153,7 @@
   textarea.t{width:100%;padding:12px 14px;border:2px solid var(--rule);border-radius:13px;background:#fff;font-size:14px;font-weight:600;color:var(--ink);font-family:'Nunito',system-ui,sans-serif;resize:vertical}
   textarea.t:focus{outline:none;border-color:var(--c-blue);box-shadow:0 0 0 4px rgba(58,169,244,.15)}
   .setnote{font-size:12px;color:var(--ink-soft);font-weight:600;margin-top:5px}
+  .setnote.clouderr{color:var(--c-red)}
   .rowtoggle{display:flex;align-items:center;gap:9px;font-weight:800;font-size:14px;cursor:pointer}
   .rowtoggle input{width:18px;height:18px;accent-color:var(--c-green)}
   .alertcard{border:2px solid rgba(255,93,93,.5);background:rgba(255,93,93,.05)}
@@ -576,6 +578,7 @@
       <span class="adminonly" style="display:inline-flex;gap:8px">
         <button class="btn ghost sm" id="doBackup">Back up</button>
         <button class="btn ghost sm" id="doRestore">Restore</button>
+        <button class="btn ghost sm" id="openCloud">Cloud</button>
         <button class="btn ghost sm" id="openSettings">Settings</button>
         <button class="btn ghost sm" id="setPin">Passkey</button>
       </span>
@@ -757,8 +760,7 @@ async function load(){
   try{ const raw=window.localStorage.getItem(KEY); if(raw) S=Object.assign(S,JSON.parse(raw)); }catch(e){}
 }
 let saveT;
-function save(){
-  dirtySinceBackup=true; updateBackupStatus();
+function saveLocalOnly(){
   clearTimeout(saveT);
   saveT=setTimeout(async()=>{
     try{
@@ -766,6 +768,11 @@ function save(){
       else window.localStorage.setItem(KEY,JSON.stringify(S));
     }catch(e){ toast('Could not save. Try again.'); }
   },120);
+}
+function save(){
+  dirtySinceBackup=true; updateBackupStatus();
+  saveLocalOnly();
+  scheduleCloudSync();
 }
 
 /* Backup status: makes the manual-backup habit safe by showing when the
@@ -1583,6 +1590,101 @@ function printRecord(studentId){
   setTimeout(()=>window.print(),60);
 }
 
+/* ===================== Google Drive cloud backup ===================== */
+const CLOUD_FILE='reading-room-backup.json';
+let cloudTokenClient=null, cloudToken='', cloudTokenExp=0, cloudSyncTimer=null, cloudSyncing=false;
+function cloudReady(){ return !!(S.cloudClientId && window.google && google.accounts && google.accounts.oauth2); }
+function initCloudClient(){
+  if(!cloudReady()) return null;
+  if(cloudTokenClient && cloudTokenClient._cid===S.cloudClientId) return cloudTokenClient;
+  cloudTokenClient=google.accounts.oauth2.initTokenClient({ client_id:S.cloudClientId, scope:'https://www.googleapis.com/auth/drive.file', callback:()=>{} });
+  cloudTokenClient._cid=S.cloudClientId;
+  return cloudTokenClient;
+}
+function getCloudToken(interactive){
+  return new Promise((resolve,reject)=>{
+    if(cloudToken && Date.now()<cloudTokenExp-60000){ resolve(cloudToken); return; }
+    const cl=initCloudClient(); if(!cl){ reject('not-ready'); return; }
+    cl.callback=(resp)=>{ if(resp&&resp.access_token){ cloudToken=resp.access_token; cloudTokenExp=Date.now()+((resp.expires_in||3600)*1000); resolve(cloudToken); } else reject((resp&&resp.error)||'auth-failed'); };
+    try{ cl.requestAccessToken({prompt: interactive?'consent':''}); }catch(e){ reject(e); }
+  });
+}
+async function driveFind(token){
+  const q=encodeURIComponent(`name='${CLOUD_FILE}' and trashed=false`);
+  const r=await fetch(`https://www.googleapis.com/drive/v3/files?q=${q}&spaces=drive&fields=files(id,modifiedTime)`,{headers:{Authorization:'Bearer '+token}});
+  if(!r.ok) throw new Error('find-failed'); const d=await r.json();
+  return d.files&&d.files[0]?d.files[0].id:null;
+}
+async function driveCreate(token){
+  const r=await fetch('https://www.googleapis.com/drive/v3/files',{method:'POST',headers:{Authorization:'Bearer '+token,'Content-Type':'application/json'},body:JSON.stringify({name:CLOUD_FILE,mimeType:'application/json'})});
+  if(!r.ok) throw new Error('create-failed'); const d=await r.json(); return d.id;
+}
+async function driveWrite(token,id,body){
+  const r=await fetch(`https://www.googleapis.com/upload/drive/v3/files/${id}?uploadType=media`,{method:'PATCH',headers:{Authorization:'Bearer '+token,'Content-Type':'application/json'},body});
+  if(!r.ok) throw new Error('write-failed');
+}
+async function driveRead(token,id){
+  const r=await fetch(`https://www.googleapis.com/drive/v3/files/${id}?alt=media`,{headers:{Authorization:'Bearer '+token}});
+  if(!r.ok) throw new Error('read-failed'); return r.text();
+}
+async function cloudPush(interactive){
+  if(cloudSyncing) return; cloudSyncing=true;
+  try{
+    const token=await getCloudToken(interactive);
+    let id=S.cloudFileId; if(id){ try{ await driveWrite(token,id,JSON.stringify(S)); }catch(e){ id=null; } }
+    if(!id){ id=await driveFind(token); if(!id) id=await driveCreate(token); S.cloudFileId=id; await driveWrite(token,id,JSON.stringify(S)); saveLocalOnly(); }
+    S.cloudLastSync=new Date().toISOString(); S.cloudError=''; saveLocalOnly(); updateCloudUI();
+    return true;
+  }catch(e){ S.cloudError=String(e&&e.message||e); saveLocalOnly(); updateCloudUI(); if(interactive) toast('Cloud sync failed — try reconnecting.'); return false; }
+  finally{ cloudSyncing=false; }
+}
+async function cloudPull(){
+  try{
+    const token=await getCloudToken(true);
+    let id=S.cloudFileId||await driveFind(token);
+    if(!id){ toast('No cloud backup found yet.'); return; }
+    const txt=await driveRead(token,id);
+    let data; try{ data=JSON.parse(txt); }catch(e){ toast('Cloud backup is unreadable.'); return; }
+    if(!data||!Array.isArray(data.books)||!Array.isArray(data.students)){ toast('Cloud backup is not valid.'); return; }
+    if(!confirm('Load the cloud backup? It will replace the library currently on this device.')) return;
+    S=Object.assign({className:'Class Reading Library',books:[],students:[]},data);
+    S.cloudFileId=id; S.cloudLastSync=new Date().toISOString();
+    save(); render(); updateCloudUI(); toast('Loaded from the cloud.');
+  }catch(e){ toast('Could not load from the cloud — try reconnecting.'); }
+}
+function cloudConnect(){ cloudPush(true).then(ok=>{ if(ok){ S.cloudConnected=true; S.cloudAuto=true; saveLocalOnly(); updateCloudUI(); toast('Connected to Google Drive.'); } }); }
+function cloudDisconnect(){ try{ if(cloudToken&&google.accounts.oauth2.revoke) google.accounts.oauth2.revoke(cloudToken,()=>{}); }catch(e){} cloudToken=''; cloudTokenExp=0; S.cloudConnected=false; S.cloudAuto=false; saveLocalOnly(); updateCloudUI(); toast('Disconnected from Google Drive.'); }
+function scheduleCloudSync(){ if(!(S.cloudConnected&&S.cloudAuto&&S.cloudClientId))return; clearTimeout(cloudSyncTimer); cloudSyncTimer=setTimeout(()=>cloudPush(false),4000); }
+function cloudStatusLine(){
+  if(!S.cloudClientId) return 'Add your Google Client ID to enable cloud backup.';
+  if(!S.cloudConnected) return 'Not connected.';
+  if(S.cloudError) return '⚠ Last sync failed — reconnect to fix.';
+  if(S.cloudLastSync) return 'Last synced '+relTime(S.cloudLastSync)+'.';
+  return 'Connected.';
+}
+function updateCloudUI(){ const el=document.getElementById('cloudStatus'); if(el){ el.textContent=cloudStatusLine(); el.className='setnote'+(S.cloudError?' clouderr':''); } }
+
+function cloudFlow(){
+  const connected=!!S.cloudConnected;
+  const s=modal(`<h3>Cloud backup · Google Drive</h3>
+    <p class="msub">Keeps an automatic off-site copy in Google Drive, and lets you restore it on any device. Use an account approved for pupil data.</p>
+    <label class="f">Google Client ID</label>
+    <input class="t" id="cid" value="${esc(S.cloudClientId||'')}" placeholder="…apps.googleusercontent.com" autocomplete="off" style="margin-bottom:8px">
+    <div class="setnote${S.cloudError?' clouderr':''}" id="cloudStatus">${esc(cloudStatusLine())}</div>
+    <label class="rowtoggle" style="margin-top:14px"><input type="checkbox" id="cauto" ${S.cloudAuto?'checked':''}> Auto-sync whenever data changes</label>
+    <div class="foot" style="flex-wrap:wrap;gap:8px">
+      <button class="btn ghost" data-close>Close</button>
+      <button class="btn ghost" id="cidSave">Save ID</button>
+      ${connected?`<button class="btn ghost" id="cDisc">Disconnect</button><button class="btn ghost" id="cPull">Restore from cloud</button><button class="btn stamp" id="cPush">Sync now</button>`:`<button class="btn stamp" id="cConn">Connect Google Drive</button>`}
+    </div>`);
+  s.querySelector('[data-close]').onclick=closeModal;
+  s.querySelector('#cidSave').onclick=()=>{ S.cloudClientId=$('#cid').value.trim(); saveLocalOnly(); closeModal(); cloudFlow(); toast('Client ID saved.'); };
+  const au=s.querySelector('#cauto'); if(au) au.onchange=()=>{ S.cloudAuto=au.checked; saveLocalOnly(); };
+  const cc=s.querySelector('#cConn'); if(cc) cc.onclick=()=>{ const v=$('#cid').value.trim(); if(v!==S.cloudClientId){ S.cloudClientId=v; saveLocalOnly(); } if(!cloudReady()){ toast('Enter your Client ID (and open the live site, not the preview).'); return; } cloudConnect(); };
+  const cd=s.querySelector('#cDisc'); if(cd) cd.onclick=()=>{ cloudDisconnect(); closeModal(); cloudFlow(); };
+  const cp=s.querySelector('#cPush'); if(cp) cp.onclick=()=>cloudPush(true).then(ok=>{ if(ok) toast('Synced to Google Drive.'); });
+  const cpl=s.querySelector('#cPull'); if(cpl) cpl.onclick=cloudPull;
+}
 function backup(){
   try{
     const blob=new Blob([JSON.stringify(S,null,2)],{type:'application/json'});
@@ -1960,6 +2062,7 @@ $('#restoreFile').onchange=e=>{ if(e.target.files&&e.target.files[0]) restore(e.
 $('#lockBtn').onclick=()=>{ if(adminMode) lockAdmin(); else unlockAdmin(); };
 $('#setPin').onclick=setPinFlow;
 $('#openSettings').onclick=settingsFlow;
+$('#openCloud').onclick=cloudFlow;
 $('#editClass').onclick=classEditor;
 
 /* ============================ boot ============================ */
