@@ -800,11 +800,17 @@ function relTime(iso){
 }
 function updateBackupStatus(){
   const el=$('#backupStatus'); if(!el)return;
-  const hasData=S.books.length||S.students.length;
   let txt, warn=false;
-  if(!lastBackupAt){ txt = hasData? 'Not backed up yet. Tap Back up to save a copy.' : 'Data lives on this device. Back it up now and then.'; warn=!!hasData; }
-  else { txt='Last backup: '+relTime(lastBackupAt)+(dirtySinceBackup?' · changes since': ''); warn=dirtySinceBackup; }
-  el.textContent=txt; el.className='foothint'+(warn?' warn':'');
+  if(S.cloudConnected){
+    if(S.cloudError){ txt='⚠ Drive sync failed — reconnect in Cloud.'; warn=true; }
+    else if(S.cloudLastSync){ txt='Last synced to Drive '+relTime(S.cloudLastSync)+'.'; }
+    else { txt='Connected to Google Drive.'; }
+  } else {
+    const hasData=S.books.length||S.students.length;
+    if(!lastBackupAt){ txt = hasData? 'Not backed up yet. Tap Back up to save a copy.' : 'Data lives on this device. Back it up now and then.'; warn=!!hasData; }
+    else { txt='Last backup: '+relTime(lastBackupAt)+(dirtySinceBackup?' · changes since': ''); warn=dirtySinceBackup; }
+  }
+  el.textContent=txt; el.className='foothint adminonly'+(warn?' warn':'');
 }
 
 /* ============================ helpers ============================ */
@@ -1662,7 +1668,7 @@ function cloudStatusLine(){
   if(S.cloudLastSync) return 'Last synced '+relTime(S.cloudLastSync)+'.';
   return 'Connected.';
 }
-function updateCloudUI(){ const el=document.getElementById('cloudStatus'); if(el){ el.textContent=cloudStatusLine(); el.className='setnote'+(S.cloudError?' clouderr':''); } }
+function updateCloudUI(){ const el=document.getElementById('cloudStatus'); if(el){ el.textContent=cloudStatusLine(); el.className='setnote'+(S.cloudError?' clouderr':''); } updateBackupStatus(); }
 
 function cloudFlow(){
   const connected=!!S.cloudConnected;
