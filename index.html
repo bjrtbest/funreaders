@@ -738,7 +738,7 @@ function coverBox(b,extra){
   const url=coverUrl(b);
   return `<div class="cover" style="--c:${colourFor(b.title)}">
     <span class="cover-t">${esc(b.title)}</span>
-    ${url?`<img src="${esc(url)}" alt="${esc(b.title)}" loading="lazy" onerror="this.remove()">`:''}
+    ${url?`<img src="${esc(url)}" alt="${esc(b.title)}" loading="lazy" referrerpolicy="no-referrer" onerror="this.remove()">`:''}
     ${b.external?`<span class="extbadge">External</span>`:''}
     ${extra||''}
   </div>`;
@@ -933,8 +933,9 @@ function stampFx(word){
 
 /* ============================ ISBN lookup (best-effort) ============================ */
 async function fetchJSON(url){ const ctrl=new AbortController(); const to=setTimeout(()=>ctrl.abort(),6500); try{ const r=await fetch(url,{signal:ctrl.signal}); clearTimeout(to); if(!r.ok) return null; return await r.json(); }catch(e){ clearTimeout(to); return null; } }
+const booksKey=()=>S.booksApiKey?('&key='+encodeURIComponent(S.booksApiKey)):'';
 async function lookupGoogleBooks(clean){
-  const d=await fetchJSON('https://www.googleapis.com/books/v1/volumes?country=GB&q=isbn:'+clean);
+  const d=await fetchJSON('https://www.googleapis.com/books/v1/volumes?country=GB&q=isbn:'+clean+booksKey());
   if(!d||!d.items||!d.items.length) return null;
   const v=d.items[0].volumeInfo||{};
   let cover=''; if(v.imageLinks){ cover=v.imageLinks.thumbnail||v.imageLinks.smallThumbnail||''; if(cover) cover=cover.replace(/^http:/,'https:').replace(/&edge=curl/,''); }
@@ -947,22 +948,25 @@ async function lookupOpenLibrary(clean){
   const rec=data&&data['ISBN:'+clean]; if(!rec) return null;
   return { title:rec.title||'', author:(rec.authors||[]).map(a=>a.name).join(', '), cover:(rec.cover&&(rec.cover.medium||rec.cover.large||rec.cover.small))||'', genre:subjectsToGenre(rec.subjects) };
 }
+async function googleCoverByTitle(title,author){
+  if(!title) return '';
+  const q=encodeURIComponent('intitle:'+title+(author?(' inauthor:'+author.split(',')[0]):''));
+  const d=await fetchJSON('https://www.googleapis.com/books/v1/volumes?country=GB&maxResults=5&q='+q+booksKey());
+  if(!d||!d.items) return '';
+  for(const it of d.items){ const il=it.volumeInfo&&it.volumeInfo.imageLinks; if(il){ let c=il.thumbnail||il.smallThumbnail; if(c) return c.replace(/^http:/,'https:').replace(/&edge=curl/,''); } }
+  return '';
+}
 async function lookupISBN(isbn){
   const clean=isbn.replace(/[^0-9Xx]/g,''); if(!clean) return null;
   const g=await lookupGoogleBooks(clean);
   const o=await lookupOpenLibrary(clean);
   if(!g&&!o) return null;
-  // Merge: prefer Google for cover/title, fall back to OL; OL cover-service as last resort.
   const pick=(a,b)=>a&&a.trim()?a:(b||'');
+  const title=pick(g&&g.title, o&&o.title), author=pick(g&&g.author, o&&o.author);
   let cover=pick(g&&g.cover, o&&o.cover), coverGuess=false;
+  if(!cover){ const c2=await googleCoverByTitle(title,author); if(c2) cover=c2; }
   if(!cover){ cover='https://covers.openlibrary.org/b/isbn/'+clean+'-M.jpg?default=false'; coverGuess=true; }
-  return {
-    title:pick(g&&g.title, o&&o.title),
-    author:pick(g&&g.author, o&&o.author),
-    cover, coverGuess,
-    genre:pick(g&&g.genre, o&&o.genre),
-    fiction:g?g.fiction:undefined
-  };
+  return { title, author, cover, coverGuess, genre:pick(g&&g.genre, o&&o.genre), fiction:g?g.fiction:undefined };
 }
 
 /* ============================ render ============================ */
@@ -1788,6 +1792,8 @@ function cloudFlow(){
     <p class="msub">Keeps an automatic off-site copy in Google Drive, and lets you restore it on any device. Use an account approved for pupil data.</p>
     <label class="f">Google Client ID</label>
     <input class="t" id="cid" value="${esc(S.cloudClientId||'')}" placeholder="…apps.googleusercontent.com" autocomplete="off" style="margin-bottom:8px">
+    <label class="f">Google Books API key <span style="font-weight:600;color:var(--ink-soft)">(for book covers)</span></label>
+    <input class="t" id="bkey" value="${esc(S.booksApiKey||'')}" placeholder="AIza…" autocomplete="off" style="margin-bottom:8px">
     <div class="setnote${S.cloudError?' clouderr':''}" id="cloudStatus">${esc(cloudStatusLine())}</div>
     <label class="rowtoggle" style="margin-top:14px"><input type="checkbox" id="cauto" ${S.cloudAuto?'checked':''}> Auto-sync whenever data changes</label>
     <div class="foot" style="flex-wrap:wrap;gap:8px">
@@ -1796,7 +1802,7 @@ function cloudFlow(){
       ${connected?`<button class="btn ghost" id="cDisc">Disconnect</button><button class="btn ghost" id="cRecover">Recover on-device copy</button><button class="btn ghost" id="cPull">Restore from cloud</button><button class="btn ${(S.cloudPaused||S.cloudNeedsAuth||S.cloudError)?'stamp':'ghost'}" id="cRe">Reconnect</button><button class="btn stamp" id="cPush">Sync now</button>`:`<button class="btn ghost" id="cRecover">Recover on-device copy</button><button class="btn stamp" id="cConn">Connect Google Drive</button>`}
     </div>`);
   s.querySelector('[data-close]').onclick=closeModal;
-  s.querySelector('#cidSave').onclick=()=>{ S.cloudClientId=$('#cid').value.trim(); saveLocalOnly(); closeModal(); cloudFlow(); toast('Client ID saved.'); };
+  s.querySelector('#cidSave').onclick=()=>{ S.cloudClientId=$('#cid').value.trim(); const bk=$('#bkey'); if(bk) S.booksApiKey=bk.value.trim(); saveLocalOnly(); closeModal(); cloudFlow(); toast('Saved.'); };
   const au=s.querySelector('#cauto'); if(au) au.onchange=()=>{ S.cloudAuto=au.checked; saveLocalOnly(); };
   const cc=s.querySelector('#cConn'); if(cc) cc.onclick=()=>{ const v=$('#cid').value.trim(); if(v!==S.cloudClientId){ S.cloudClientId=v; saveLocalOnly(); } if(!S.cloudClientId){ toast('Enter your Client ID first.'); return; } cloudConnect(); };
   const cd=s.querySelector('#cDisc'); if(cd) cd.onclick=()=>{ cloudDisconnect(); closeModal(); cloudFlow(); };
