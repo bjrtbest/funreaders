@@ -154,6 +154,18 @@
   textarea.t:focus{outline:none;border-color:var(--c-blue);box-shadow:0 0 0 4px rgba(58,169,244,.15)}
   .setnote{font-size:12px;color:var(--ink-soft);font-weight:600;margin-top:5px}
   .setnote.clouderr{color:var(--c-red)}
+  /* quick add */
+  .racount{font-family:'Fredoka',system-ui,sans-serif;font-weight:600;color:var(--c-green);margin:12px 0 8px}
+  .ralist{display:flex;flex-direction:column;gap:8px;max-height:52vh;overflow:auto}
+  .racard{display:flex;align-items:center;gap:12px;border:1px solid var(--rule);border-radius:14px;padding:8px 10px;animation:popin .3s ease}
+  .racard .ra-c{width:40px;flex:0 0 40px}
+  .racard .ra-m{flex:1;min-width:0}
+  .racard .ra-t{font-weight:800;font-size:14px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+  .racard .ra-s{font-size:12px;color:var(--ink-soft);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+  .racard .ra-dupe{color:var(--c-orange);font-weight:700}
+  .racard .ra-flag{font-size:11px;font-weight:800;color:var(--c-orange);margin-top:2px}
+  .racard .ra-acts{display:flex;align-items:center;gap:6px;flex:0 0 auto}
+  .racard .ra-acts .iconbtn{width:34px;height:34px;font-size:16px;border-radius:10px}
   .rowtoggle{display:flex;align-items:center;gap:9px;font-weight:800;font-size:14px;cursor:pointer}
   .rowtoggle input{width:18px;height:18px;accent-color:var(--c-green)}
   .alertcard{border:2px solid rgba(255,93,93,.5);background:rgba(255,93,93,.05)}
@@ -920,21 +932,37 @@ function stampFx(word){
 }
 
 /* ============================ ISBN lookup (best-effort) ============================ */
+async function fetchJSON(url){ const ctrl=new AbortController(); const to=setTimeout(()=>ctrl.abort(),6500); try{ const r=await fetch(url,{signal:ctrl.signal}); clearTimeout(to); if(!r.ok) return null; return await r.json(); }catch(e){ clearTimeout(to); return null; } }
+async function lookupGoogleBooks(clean){
+  const d=await fetchJSON('https://www.googleapis.com/books/v1/volumes?country=GB&q=isbn:'+clean);
+  if(!d||!d.items||!d.items.length) return null;
+  const v=d.items[0].volumeInfo||{};
+  let cover=''; if(v.imageLinks){ cover=v.imageLinks.thumbnail||v.imageLinks.smallThumbnail||''; if(cover) cover=cover.replace(/^http:/,'https:').replace(/&edge=curl/,''); }
+  const cats=(v.categories||[]).join(' | ');
+  const fiction=/fiction/i.test(cats)&&!/non-?fiction/i.test(cats);
+  return { title:v.title||'', author:(v.authors||[]).join(', '), cover, genre:resolveGenre(subjectsToGenre((v.categories||[]).map(c=>({name:c})))), _cats:cats, fiction };
+}
+async function lookupOpenLibrary(clean){
+  const data=await fetchJSON('https://openlibrary.org/api/books?bibkeys=ISBN:'+clean+'&format=json&jscmd=data');
+  const rec=data&&data['ISBN:'+clean]; if(!rec) return null;
+  return { title:rec.title||'', author:(rec.authors||[]).map(a=>a.name).join(', '), cover:(rec.cover&&(rec.cover.medium||rec.cover.large||rec.cover.small))||'', genre:subjectsToGenre(rec.subjects) };
+}
 async function lookupISBN(isbn){
-  const clean=isbn.replace(/[^0-9Xx]/g,'');
-  const ctrl=new AbortController(); const to=setTimeout(()=>ctrl.abort(),6000);
-  try{
-    const res=await fetch('https://openlibrary.org/api/books?bibkeys=ISBN:'+clean+'&format=json&jscmd=data',{signal:ctrl.signal});
-    clearTimeout(to);
-    const data=await res.json(); const rec=data['ISBN:'+clean];
-    if(!rec) return null;
-    return {
-      title:rec.title||'',
-      author:(rec.authors||[]).map(a=>a.name).join(', '),
-      cover:(rec.cover&&(rec.cover.medium||rec.cover.large||rec.cover.small))||'',
-      genre:subjectsToGenre(rec.subjects)
-    };
-  }catch(e){ clearTimeout(to); return null; }
+  const clean=isbn.replace(/[^0-9Xx]/g,''); if(!clean) return null;
+  const g=await lookupGoogleBooks(clean);
+  const o=await lookupOpenLibrary(clean);
+  if(!g&&!o) return null;
+  // Merge: prefer Google for cover/title, fall back to OL; OL cover-service as last resort.
+  const pick=(a,b)=>a&&a.trim()?a:(b||'');
+  let cover=pick(g&&g.cover, o&&o.cover), coverGuess=false;
+  if(!cover){ cover='https://covers.openlibrary.org/b/isbn/'+clean+'-M.jpg?default=false'; coverGuess=true; }
+  return {
+    title:pick(g&&g.title, o&&o.title),
+    author:pick(g&&g.author, o&&o.author),
+    cover, coverGuess,
+    genre:pick(g&&g.genre, o&&o.genre),
+    fiction:g?g.fiction:undefined
+  };
 }
 
 /* ============================ render ============================ */
@@ -1112,7 +1140,10 @@ function deskView(){
 function libraryView(){
   return `
   <section class="card noprint adminonly">
-    <h2 class="sec">Add a book</h2>
+    <div style="display:flex;justify-content:space-between;align-items:center;gap:10px;flex-wrap:wrap;margin-bottom:4px">
+      <h2 class="sec" style="margin:0">Add a book</h2>
+      <button class="btn smartbtn sm" id="quickAdd">⚡ Quick add (scan)</button>
+    </div>
     <div class="scanbar" style="margin-bottom:12px">
       <input class="t" id="addIsbn" placeholder="ISBN (barcode number)…" autocomplete="off" inputmode="numeric">
       <button class="btn ghost" id="fetchIsbn">Look up</button>
@@ -1127,7 +1158,7 @@ function libraryView(){
     </div>
     <div class="row" style="margin-top:12px">
       <div style="flex:2 1 220px"><label class="f">Series (optional)</label><input class="t" id="addSeries" placeholder="e.g. Harry Potter"></div>
-      <div><label class="f">Book # in series</label><input class="t" id="addSeriesNum" inputmode="numeric" placeholder="e.g. 1"></div>
+      <div><label class="f"># in series (optional)</label><input class="t" id="addSeriesNum" inputmode="numeric" placeholder="leave blank if unsure"></div>
       <div style="display:flex;align-items:flex-end"><button class="btn" id="addBook" style="width:100%">Add to shelf</button></div>
     </div>
     ${recReadsOn()?`<div class="row" style="margin-top:12px"><div style="flex:1 1 100%"><label class="f">Recommended read</label>${recButtons('addRec',[])}</div></div>`:''}
@@ -1888,6 +1919,54 @@ function handleScan(raw){
 }
 
 /* Resize an uploaded image to a small JPEG data URL to keep storage light. */
+let raCount=0;
+function rapidAddFlow(){
+  raCount=0;
+  const s=modal(`<h3>⚡ Quick add books</h3>
+    <p class="msub">Scan barcodes one after another — each book is added automatically. No barcode? Use the normal “Add a book” form instead.</p>
+    <div class="row" style="margin-bottom:8px"><div style="flex:1 1 100%"><label class="f">Add all of these to a series (optional)</label><input class="t" id="raSeries" placeholder="e.g. Harry Potter" autocomplete="off"></div></div>
+    <div class="scanbar"><input class="t" id="raScan" placeholder="Scan a barcode…" autocomplete="off"><button class="btn stamp" id="raGo">Add</button></div>
+    <div class="racount" id="raCount">0 added this session</div>
+    <div class="ralist" id="raList"></div>
+    <div class="foot"><button class="btn stamp" data-close>Done</button></div>`,'wide');
+  s.querySelector('[data-close]').onclick=()=>{ closeModal(); render(); };
+  const inp=s.querySelector('#raScan');
+  const refocus=()=>setTimeout(()=>{ try{ inp.focus(); }catch(e){} },30);
+  const updateCount=()=>{ const c=s.querySelector('#raCount'); if(c) c.textContent=raCount+' added this session'; };
+  function cardHTML(o){
+    const b=o.b;
+    if(o.dupe) return `<div class="ra-c">${coverBox(b)}</div><div class="ra-m"><div class="ra-t">${esc(b.title)}</div><div class="ra-s ra-dupe">Already on the shelf — skipped</div></div>`;
+    if(o.loading) return `<div class="ra-c">${coverBox(b)}</div><div class="ra-m"><div class="ra-t">Looking up…</div><div class="ra-s mono">${esc(b.isbn)}</div></div>`;
+    const flags=[]; if(!b.cover) flags.push('needs a cover'); if(!b.author||/^Unknown|^Book /.test(b.title)) flags.push('check details');
+    return `<div class="ra-c">${coverBox(b)}</div>
+      <div class="ra-m"><div class="ra-t">✓ ${esc(b.title)}</div>
+        <div class="ra-s">${esc(b.author||'')}${b.genre?' · '+esc(b.genre):''}${b.series?' · '+esc(b.series):''}</div>
+        ${flags.length?`<div class="ra-flag">${flags.join(' · ')}</div>`:''}</div>
+      <div class="ra-acts"><button class="iconbtn ra-cam" aria-label="Take cover photo">📷</button><input type="file" accept="image/*" capture="environment" class="ra-file" style="display:none"><button class="btn ghost sm ra-edit">Edit</button></div>`;
+  }
+  function wireCard(div,b){
+    const cam=div.querySelector('.ra-cam'), file=div.querySelector('.ra-file'), edit=div.querySelector('.ra-edit');
+    if(cam&&file){ cam.onclick=()=>file.click(); file.onchange=e=>{ const f=e.target.files&&e.target.files[0]; if(!f)return; fileToCover(f,url=>{ if(!url){toast('Could not read that image.');return;} b.cover=url; save(); div.innerHTML=cardHTML({b}); wireCard(div,b); }); e.target.value=''; }; }
+    if(edit) edit.onclick=()=>{ closeModal(); editBook(b.id); };
+  }
+  function addCard(o){ const list=s.querySelector('#raList'); const div=document.createElement('div'); div.className='racard'; div.innerHTML=cardHTML(o); list.prepend(div); if(o.b&&!o.loading&&!o.dupe) wireCard(div,o.b); return div; }
+  const go=async()=>{
+    const raw=inp.value.trim(); inp.value=''; refocus(); if(!raw) return;
+    const clean=raw.replace(/[^0-9Xx]/g,''); if(clean.length<8){ toast('That does not look like a barcode. For no-barcode books use the normal Add a book form.'); return; }
+    const existing=classBooks().find(b=>(b.isbn||'').replace(/[^0-9Xx]/g,'')===clean);
+    if(existing){ addCard({b:existing,dupe:true}); return; }
+    const nb={id:uid(),isbn:clean,title:'Looking up…',author:'',level:'',genre:'',series:$('#raSeries').value.trim(),seriesNum:null,cover:''};
+    S.books.push(nb);
+    const div=addCard({b:nb,loading:true});
+    const info=await lookupISBN(clean);
+    if(info){ nb.title=info.title||('Book '+clean.slice(-4)); nb.author=info.author||''; nb.genre=info.genre||''; nb.cover=info.coverGuess?'':(info.cover||''); if(typeof info.fiction==='boolean') nb.fiction=info.fiction; }
+    else nb.title='Unknown book '+clean.slice(-4);
+    save(); raCount++; updateCount(); div.innerHTML=cardHTML({b:nb}); wireCard(div,nb);
+  };
+  s.querySelector('#raGo').onclick=go;
+  inp.onkeydown=e=>{ if(e.key==='Enter'){ e.preventDefault(); go(); } };
+  refocus();
+}
 function fileToCover(file,cb){
   const r=new FileReader();
   r.onload=()=>{ const img=new Image(); img.onload=()=>{
@@ -2116,12 +2195,13 @@ function wire(){
       S.books.push({id:uid(),isbn:$('#addIsbn').value.replace(/[^0-9Xx]/g,''),title,author:$('#addAuthor').value.trim(),level:$('#addLevel').value,genre:$('#addGenre').value,series:$('#addSeries').value.trim(),seriesNum:isNaN(sn)?null:sn,recFor:readRec('addRec'),cover:window._pendingCover||''});
       window._pendingCover=''; save(); render(); toast('Added to the shelf.');
     };
+    const qa=$('#quickAdd'); if(qa) qa.onclick=rapidAddFlow;
     $('#fetchIsbn').onclick=async()=>{
       const raw=$('#addIsbn').value.replace(/[^0-9Xx]/g,''); if(!raw){toast('Enter an ISBN first.');return;}
       $('#fetchIsbn').textContent='Looking…'; $('#fetchIsbn').disabled=true;
       const info=await lookupISBN(raw);
       $('#fetchIsbn').textContent='Look up'; $('#fetchIsbn').disabled=false;
-      if(info){ $('#addTitle').value=info.title; $('#addAuthor').value=info.author; if(info.genre)$('#addGenre').value=info.genre; window._pendingCover=info.cover||''; toast('Found it. Check and add.'); }
+      if(info){ $('#addTitle').value=info.title; $('#addAuthor').value=info.author; if(info.genre)$('#addGenre').value=info.genre; window._pendingCover=info.coverGuess?'':(info.cover||''); toast('Found it. Check and add.'); }
       else toast('No match online. Type the details in.');
     };
     const sortSel=$('#shelfSortSel'); if(sortSel){ sortSel.value=shelfSort; sortSel.onchange=()=>{ shelfSort=sortSel.value; render(); }; }
