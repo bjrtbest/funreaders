@@ -764,10 +764,17 @@ function saveLocalOnly(){
   clearTimeout(saveT);
   saveT=setTimeout(async()=>{
     try{
-      if(claudeStore) await claudeStore.set(KEY,JSON.stringify(S),false);
-      else window.localStorage.setItem(KEY,JSON.stringify(S));
+      const str=JSON.stringify(S);
+      if(claudeStore) await claudeStore.set(KEY,str,false); else window.localStorage.setItem(KEY,str);
+      if((S.books.length+S.students.length)>0){
+        const safe=JSON.stringify({at:new Date().toISOString(),books:S.books.length,s:S});
+        try{ if(claudeStore) await claudeStore.set(KEY+':safe',safe,false); else window.localStorage.setItem(KEY+':safe',safe); }catch(e){}
+      }
     }catch(e){ toast('Could not save. Try again.'); }
   },120);
+}
+async function readSafe(){
+  try{ let raw; if(claudeStore){ const r=await claudeStore.get(KEY+':safe',false); raw=r&&r.value; } else raw=window.localStorage.getItem(KEY+':safe'); return raw?JSON.parse(raw):null; }catch(e){ return null; }
 }
 function save(){
   dirtySinceBackup=true; updateBackupStatus();
@@ -802,7 +809,9 @@ function updateBackupStatus(){
   const el=$('#backupStatus'); if(!el)return;
   let txt, warn=false;
   if(S.cloudConnected){
-    if(S.cloudError){ txt='⚠ Drive sync failed — reconnect in Cloud.'; warn=true; }
+    if(S.cloudPaused){ txt='⏸ Drive auto-sync paused — open Cloud to review.'; warn=true; }
+    else if(S.cloudNeedsAuth){ txt='🔑 Reconnect Google Drive (Cloud → Reconnect).'; warn=true; }
+    else if(S.cloudError){ txt='⚠ Drive sync failed — reconnect in Cloud.'; warn=true; }
     else if(S.cloudLastSync){ txt='Last synced to Drive '+relTime(S.cloudLastSync)+'.'; }
     else { txt='Connected to Google Drive.'; }
   } else {
@@ -1054,10 +1063,23 @@ function goalCard(){
     <div class="goalsub">${hit?`The class read ${done} books this term — amazing!`:`${target-done} more book${target-done!==1?'s':''} to reach the goal. Keep reading!`}</div>
   </section>`;
 }
+function cloudBanner(){
+  if(!S.cloudConnected) return '';
+  if(!(S.cloudPaused||S.cloudNeedsAuth||S.cloudError)) return '';
+  const msg=S.cloudPaused?'Auto-sync is paused because this device has far fewer books than your cloud backup. Your backup is safe. Open Cloud to review or restore it.'
+    :S.cloudNeedsAuth?'Google sign-in has expired, so auto-sync is off. Reconnect to resume (on iPad, do this in Safari).'
+    :'The last Google Drive sync failed. Reconnect to resume backing up.';
+  return `<section class="card alertcard">
+    <div class="alerthead">☁ Google Drive needs attention</div>
+    <div style="font-size:13.5px;color:var(--ink);margin-bottom:10px">${msg}</div>
+    <div style="display:flex;gap:8px;flex-wrap:wrap"><button class="btn stamp sm" data-opencloud>Open Cloud</button></div>
+  </section>`;
+}
 function deskView(){
   const reading=S.students.filter(s=>s.currentBookId&&!isExtLoan(s)&&!s.teacher);
   return `
   ${adminMode?deskAlerts():''}
+  ${adminMode?cloudBanner():''}
   <section class="card">
     <h2 class="sec">The desk</h2>
     <div class="scanbar">
@@ -1598,7 +1620,8 @@ function printRecord(studentId){
 
 /* ===================== Google Drive cloud backup ===================== */
 const CLOUD_FILE='reading-room-backup.json';
-let cloudTokenClient=null, cloudToken='', cloudTokenExp=0, cloudSyncTimer=null, cloudSyncing=false;
+const CLOUD_PREV='reading-room-backup-previous.json';
+let cloudTokenClient=null, cloudToken='', cloudTokenExp=0, cloudSyncTimer=null, cloudSyncing=false, cloudLastGoodStr='';
 function cloudReady(){ return !!(S.cloudClientId && window.google && google.accounts && google.accounts.oauth2); }
 function initCloudClient(){
   if(!cloudReady()) return null;
@@ -1610,9 +1633,10 @@ function initCloudClient(){
 function getCloudToken(interactive){
   return new Promise((resolve,reject)=>{
     if(cloudToken && Date.now()<cloudTokenExp-60000){ resolve(cloudToken); return; }
+    if(!interactive){ reject('need-auth'); return; } // never open a popup in the background
     const cl=initCloudClient(); if(!cl){ reject('not-ready'); return; }
     cl.callback=(resp)=>{ if(resp&&resp.access_token){ cloudToken=resp.access_token; cloudTokenExp=Date.now()+((resp.expires_in||3600)*1000); resolve(cloudToken); } else reject((resp&&resp.error)||'auth-failed'); };
-    try{ cl.requestAccessToken({prompt: interactive?'consent':''}); }catch(e){ reject(e); }
+    try{ cl.requestAccessToken({prompt:'consent'}); }catch(e){ reject(e); }
   });
 }
 async function driveFind(token){
@@ -1633,15 +1657,42 @@ async function driveRead(token,id){
   const r=await fetch(`https://www.googleapis.com/drive/v3/files/${id}?alt=media`,{headers:{Authorization:'Bearer '+token}});
   if(!r.ok) throw new Error('read-failed'); return r.text();
 }
+async function drivePrevId(token){
+  const q=encodeURIComponent(`name='${CLOUD_PREV}' and trashed=false`);
+  const r=await fetch(`https://www.googleapis.com/drive/v3/files?q=${q}&spaces=drive&fields=files(id)`,{headers:{Authorization:'Bearer '+token}});
+  if(r.ok){ const d=await r.json(); if(d.files&&d.files[0]) return d.files[0].id; }
+  const cr=await fetch('https://www.googleapis.com/drive/v3/files',{method:'POST',headers:{Authorization:'Bearer '+token,'Content-Type':'application/json'},body:JSON.stringify({name:CLOUD_PREV,mimeType:'application/json'})});
+  if(!cr.ok) throw new Error('prev-failed'); const cd=await cr.json(); return cd.id;
+}
+async function cloudCurrentCount(token){
+  let id=S.cloudFileId||await driveFind(token); if(!id) return null; S.cloudFileId=id;
+  const txt=await driveRead(token,id);
+  try{ const d=JSON.parse(txt); return Array.isArray(d.books)?d.books.length:null; }catch(e){ return null; }
+}
 async function cloudPush(interactive){
-  if(cloudSyncing) return; cloudSyncing=true;
+  if(cloudSyncing) return false; cloudSyncing=true;
   try{
-    const token=await getCloudToken(interactive);
-    let id=S.cloudFileId; if(id){ try{ await driveWrite(token,id,JSON.stringify(S)); }catch(e){ id=null; } }
-    if(!id){ id=await driveFind(token); if(!id) id=await driveCreate(token); S.cloudFileId=id; await driveWrite(token,id,JSON.stringify(S)); saveLocalOnly(); }
-    S.cloudLastSync=new Date().toISOString(); S.cloudError=''; saveLocalOnly(); updateCloudUI();
+    let token;
+    try{ token=await getCloudToken(interactive); }
+    catch(e){ if(String(e)==='need-auth'){ S.cloudNeedsAuth=true; saveLocalOnly(); updateCloudUI(); } else if(interactive){ S.cloudError=String(e&&e.message||e); saveLocalOnly(); updateCloudUI(); toast('Could not connect to Google Drive.'); } return false; }
+    // Empty-overwrite guard: never clobber a much bigger cloud backup.
+    const newCount=S.books.length;
+    let cloudCount=S.cloudCount||0;
+    if(interactive){ try{ const c=await cloudCurrentCount(token); if(c!=null) cloudCount=c; }catch(e){} }
+    if(cloudCount>=10 && newCount < cloudCount*0.5){
+      if(interactive){
+        if(!confirm(`This looks wrong.\n\nYou're about to save ${newCount} book(s), but your cloud backup has ${cloudCount}. Saving now could wipe your backup.\n\nIf you meant to bring the cloud copy onto this device, tap Cancel and use "Restore from cloud" instead.\n\nSave anyway?`)){ S.cloudPaused=true; saveLocalOnly(); updateCloudUI(); return false; }
+      } else { S.cloudPaused=true; saveLocalOnly(); updateCloudUI(); return false; }
+    }
+    const newStr=JSON.stringify(S);
+    // Roll the last good state into a previous-copy file first (best effort).
+    if(cloudLastGoodStr && cloudLastGoodStr!==newStr){ try{ const pid=S.cloudPrevFileId||await drivePrevId(token); if(pid){ S.cloudPrevFileId=pid; await driveWrite(token,pid,cloudLastGoodStr); } }catch(e){} }
+    let id=S.cloudFileId; if(id){ try{ await driveWrite(token,id,newStr); }catch(e){ id=null; } }
+    if(!id){ id=await driveFind(token); if(!id) id=await driveCreate(token); S.cloudFileId=id; await driveWrite(token,id,newStr); }
+    cloudLastGoodStr=newStr;
+    S.cloudCount=newCount; S.cloudLastSync=new Date().toISOString(); S.cloudError=''; S.cloudPaused=false; S.cloudNeedsAuth=false; saveLocalOnly(); updateCloudUI();
     return true;
-  }catch(e){ S.cloudError=String(e&&e.message||e); saveLocalOnly(); updateCloudUI(); if(interactive) toast('Cloud sync failed — try reconnecting.'); return false; }
+  }catch(e){ S.cloudError=String(e&&e.message||e); saveLocalOnly(); updateCloudUI(); if(interactive) toast('Cloud sync failed — try Reconnect.'); return false; }
   finally{ cloudSyncing=false; }
 }
 async function cloudPull(){
@@ -1654,17 +1705,47 @@ async function cloudPull(){
     if(!data||!Array.isArray(data.books)||!Array.isArray(data.students)){ toast('Cloud backup is not valid.'); return; }
     if(!confirm('Load the cloud backup? It will replace the library currently on this device.')) return;
     S=Object.assign({className:'Class Reading Library',books:[],students:[]},data);
-    S.cloudFileId=id; S.cloudLastSync=new Date().toISOString();
+    S.cloudFileId=id; S.cloudLastSync=new Date().toISOString(); S.cloudCount=S.books.length; S.cloudPaused=false; S.cloudNeedsAuth=false; S.cloudError='';
+    cloudLastGoodStr=JSON.stringify(S);
     save(); render(); updateCloudUI(); toast('Loaded from the cloud.');
   }catch(e){ toast('Could not load from the cloud — try reconnecting.'); }
 }
-function cloudConnect(){ cloudPush(true).then(ok=>{ if(ok){ S.cloudConnected=true; S.cloudAuto=true; saveLocalOnly(); updateCloudUI(); toast('Connected to Google Drive.'); } }); }
-function cloudDisconnect(){ try{ if(cloudToken&&google.accounts.oauth2.revoke) google.accounts.oauth2.revoke(cloudToken,()=>{}); }catch(e){} cloudToken=''; cloudTokenExp=0; S.cloudConnected=false; S.cloudAuto=false; saveLocalOnly(); updateCloudUI(); toast('Disconnected from Google Drive.'); }
-function scheduleCloudSync(){ if(!(S.cloudConnected&&S.cloudAuto&&S.cloudClientId))return; clearTimeout(cloudSyncTimer); cloudSyncTimer=setTimeout(()=>cloudPush(false),4000); }
+function authFriendly(){ const ua=navigator.userAgent; const iOS=/iP(hone|ad|od)/.test(ua)||(navigator.platform==='MacIntel'&&navigator.maxTouchPoints>1); const standalone=window.navigator.standalone===true||(window.matchMedia&&matchMedia('(display-mode: standalone)').matches); const notSafari=/CriOS|FxiOS|EdgiOS|OPiOS/.test(ua); return !(iOS&&(standalone||notSafari)); }
+function safariNudge(){
+  const s=modal(`<h3>Reconnect in Safari</h3>
+    <p class="msub">On iPad, Google sign-in only works reliably in <b>Safari</b> — not Chrome or the Home Screen app.</p>
+    <ol style="line-height:1.75;padding-left:20px">
+      <li>Open <b>Safari</b> and go to <b>funclassreaders.com</b></li>
+      <li>Unlock admin, tap <b>Cloud</b>, then <b>Connect / Reconnect</b></li>
+      <li>Once it shows “Last synced”, you can go back to using it anywhere.</li>
+    </ol>
+    <div class="foot"><button class="btn stamp" data-close>Got it</button></div>`);
+  s.querySelector('[data-close]').onclick=closeModal;
+}
+function cloudConnect(){
+  if(!authFriendly()){ safariNudge(); return; }
+  if(!S.cloudClientId){ toast('Enter your Client ID first.'); return; }
+  getCloudToken(true).then(()=>{
+    S.cloudConnected=true; S.cloudNeedsAuth=false; S.cloudError=''; saveLocalOnly(); updateCloudUI();
+    return cloudPush(true);
+  }).then(ok=>{ if(ok){ S.cloudAuto=true; saveLocalOnly(); toast('Connected to Google Drive.'); } else { closeModal(); cloudFlow(); } })
+   .catch(()=>{ toast('Could not connect — on iPad, try in Safari.'); });
+}
+function cloudReconnect(){ if(!authFriendly()){ safariNudge(); return; } cloudToken=''; cloudTokenExp=0; cloudPush(true).then(ok=>{ if(ok) toast('Reconnected — syncing resumed.'); }); }
+async function recoverLocal(){
+  const safe=await readSafe(); if(!safe||!safe.s||!Array.isArray(safe.s.books)){ toast('No on-device safety copy found.'); return; }
+  if(!confirm(`Restore the on-device safety copy?\n\nIt has ${safe.s.books.length} book(s), saved ${relTime(safe.at)}. This replaces what's on the device now.`)) return;
+  S=Object.assign({className:'Class Reading Library',books:[],students:[]},safe.s);
+  save(); render(); toast('Recovered the on-device copy.');
+}
+function cloudDisconnect(){ try{ if(cloudToken&&google.accounts.oauth2.revoke) google.accounts.oauth2.revoke(cloudToken,()=>{}); }catch(e){} cloudToken=''; cloudTokenExp=0; S.cloudConnected=false; S.cloudAuto=false; S.cloudPaused=false; S.cloudNeedsAuth=false; saveLocalOnly(); updateCloudUI(); toast('Disconnected from Google Drive.'); }
+function scheduleCloudSync(){ if(!(S.cloudConnected&&S.cloudAuto&&S.cloudClientId)||S.cloudPaused||S.cloudNeedsAuth)return; clearTimeout(cloudSyncTimer); cloudSyncTimer=setTimeout(()=>cloudPush(false),4000); }
 function cloudStatusLine(){
   if(!S.cloudClientId) return 'Add your Google Client ID to enable cloud backup.';
   if(!S.cloudConnected) return 'Not connected.';
-  if(S.cloudError) return '⚠ Last sync failed — reconnect to fix.';
+  if(S.cloudPaused) return '⏸ Auto-sync paused — the cloud backup looks bigger than this device. Use “Restore from cloud”, or Sync now to override.';
+  if(S.cloudNeedsAuth) return '🔑 Sign-in expired — tap Reconnect (in Safari on iPad).';
+  if(S.cloudError) return '⚠ Last sync failed — tap Reconnect.';
   if(S.cloudLastSync) return 'Last synced '+relTime(S.cloudLastSync)+'.';
   return 'Connected.';
 }
@@ -1681,15 +1762,17 @@ function cloudFlow(){
     <div class="foot" style="flex-wrap:wrap;gap:8px">
       <button class="btn ghost" data-close>Close</button>
       <button class="btn ghost" id="cidSave">Save ID</button>
-      ${connected?`<button class="btn ghost" id="cDisc">Disconnect</button><button class="btn ghost" id="cPull">Restore from cloud</button><button class="btn stamp" id="cPush">Sync now</button>`:`<button class="btn stamp" id="cConn">Connect Google Drive</button>`}
+      ${connected?`<button class="btn ghost" id="cDisc">Disconnect</button><button class="btn ghost" id="cRecover">Recover on-device copy</button><button class="btn ghost" id="cPull">Restore from cloud</button><button class="btn ${(S.cloudPaused||S.cloudNeedsAuth||S.cloudError)?'stamp':'ghost'}" id="cRe">Reconnect</button><button class="btn stamp" id="cPush">Sync now</button>`:`<button class="btn ghost" id="cRecover">Recover on-device copy</button><button class="btn stamp" id="cConn">Connect Google Drive</button>`}
     </div>`);
   s.querySelector('[data-close]').onclick=closeModal;
   s.querySelector('#cidSave').onclick=()=>{ S.cloudClientId=$('#cid').value.trim(); saveLocalOnly(); closeModal(); cloudFlow(); toast('Client ID saved.'); };
   const au=s.querySelector('#cauto'); if(au) au.onchange=()=>{ S.cloudAuto=au.checked; saveLocalOnly(); };
-  const cc=s.querySelector('#cConn'); if(cc) cc.onclick=()=>{ const v=$('#cid').value.trim(); if(v!==S.cloudClientId){ S.cloudClientId=v; saveLocalOnly(); } if(!cloudReady()){ toast('Enter your Client ID (and open the live site, not the preview).'); return; } cloudConnect(); };
+  const cc=s.querySelector('#cConn'); if(cc) cc.onclick=()=>{ const v=$('#cid').value.trim(); if(v!==S.cloudClientId){ S.cloudClientId=v; saveLocalOnly(); } if(!S.cloudClientId){ toast('Enter your Client ID first.'); return; } cloudConnect(); };
   const cd=s.querySelector('#cDisc'); if(cd) cd.onclick=()=>{ cloudDisconnect(); closeModal(); cloudFlow(); };
   const cp=s.querySelector('#cPush'); if(cp) cp.onclick=()=>cloudPush(true).then(ok=>{ if(ok) toast('Synced to Google Drive.'); });
   const cpl=s.querySelector('#cPull'); if(cpl) cpl.onclick=cloudPull;
+  const cre=s.querySelector('#cRe'); if(cre) cre.onclick=cloudReconnect;
+  const crv=s.querySelector('#cRecover'); if(crv) crv.onclick=recoverLocal;
 }
 function backup(){
   try{
@@ -1700,7 +1783,7 @@ function backup(){
     document.body.appendChild(a); a.click(); a.remove();
     setTimeout(()=>URL.revokeObjectURL(url),1500);
     lastBackupAt=new Date().toISOString(); dirtySinceBackup=false; saveMeta(); updateBackupStatus();
-    toast('Backup file saved.');
+    toast('Now choose “Save to Files” (or a cloud folder) to finish saving the backup.');
   }catch(e){ toast('Could not create the backup.'); }
 }
 function restore(file){
@@ -2000,6 +2083,7 @@ function wire(){
     if(bk){ bookDetail(bk.dataset.book); return; }
     const t=e.target.closest('button'); if(!t)return;
     if(t.id==='hideLentBtn'){ hideLent=!hideLent; render(); return; }
+    if(t.hasAttribute('data-opencloud')){ cloudFlow(); return; }
     if(t.hasAttribute('data-year')){ readerYear=t.dataset.year; render(); return; }
     if(t.hasAttribute('data-anayear')){ anaYear=t.dataset.anayear; render(); return; }
     if(t.hasAttribute('data-boardwin')){ boardWindow=t.dataset.boardwin; render(); return; }
@@ -2082,6 +2166,17 @@ $('#editClass').onclick=classEditor;
   $('#loading').style.display='none';
   $('#app').style.display='block';
   render();
+  // Safety net: if we opened with no data but a recent on-device copy exists, offer it.
+  if((S.books.length+S.students.length)===0){
+    const safe=await readSafe();
+    if(safe&&safe.s&&Array.isArray(safe.s.books)&&safe.s.books.length){
+      const m=modal(`<h3>Recover your library?</h3>
+        <p class="msub">This device has no data loaded, but a saved copy was found with <b>${safe.s.books.length} book(s)</b> from ${esc(relTime(safe.at))}. Would you like to restore it?</p>
+        <div class="foot"><button class="btn ghost" data-close>Not now</button><button class="btn stamp" id="recNow">Restore it</button></div>`);
+      m.querySelector('[data-close]').onclick=closeModal;
+      m.querySelector('#recNow').onclick=()=>{ S=Object.assign({className:'Class Reading Library',books:[],students:[]},safe.s); save(); closeModal(); render(); toast('Library recovered.'); };
+    }
+  }
 })();
 </script>
 </body>
